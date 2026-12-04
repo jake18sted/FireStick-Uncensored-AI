@@ -18,6 +18,7 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("venice", 0) }
     private lateinit var status: TextView
     private lateinit var preview: ImageView
+    private lateinit var selectedThumbs: LinearLayout
     private lateinit var resultsContainer: LinearLayout
     private val results = mutableListOf<File>()
 
@@ -33,23 +34,29 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply { addView(root) }
 
         val title = TextView(this).apply {
-            text = "Uncensored AI (Venice) v1.12"
+            text = "Uncensored AI (Venice) v1.13"
             textSize = 26f
             setTextColor(0xFFFFFFFF.toInt())
         }
         status = TextView(this).apply {
-            text = "Ready. Seedream V5.5 / Seedance 2.5. Select 1+ references or prompt only."
+            text = "Ready. Seedream V5.5 / Seedance 2.5. Select 1+ references (multi) or prompt only."
             textSize = 16f
             setTextColor(0xFFCCCCCC.toInt())
             setPadding(0, 8, 0, 16)
         }
         preview = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(400, 300).apply { bottomMargin = 16 }
+            layoutParams = LinearLayout.LayoutParams(400, 300).apply { bottomMargin = 8 }
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(0xFF222222.toInt())
             isFocusable = true
             setOnClickListener { if (selectedImageUris.isNotEmpty()) openViewer(selectedImageUris.first(), false) }
         }
+
+        selectedThumbs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 16)
+        }
+        val thumbsScroll = HorizontalScrollView(this).apply { addView(selectedThumbs) }
 
         fun btn(label: String, action: () -> Unit) = Button(this).apply {
             text = label
@@ -64,11 +71,17 @@ class MainActivity : Activity() {
         root.addView(title)
         root.addView(status)
         root.addView(preview)
-        root.addView(btn("Select / Upload References (multi)") { pickImages() })
-        root.addView(btn("Clear References") { selectedImageUris.clear(); preview.setImageDrawable(null); status.text = "References cleared" })
+        root.addView(thumbsScroll)
+        root.addView(btn("Select Multiple References") { pickImages() })
+        root.addView(btn("Clear References") { 
+            selectedImageUris.clear()
+            selectedThumbs.removeAllViews()
+            preview.setImageDrawable(null)
+            status.text = "References cleared"
+        })
         root.addView(btn("Set Venice API Key") { setKey() })
-        root.addView(btn("Edit Image (with reference(s))") { doEdit() })
-        root.addView(btn("Animate Video (with reference(s) - Seedance)") { doAnimate(true) })
+        root.addView(btn("Edit Image (uses first reference)") { doEdit() })
+        root.addView(btn("Animate Video (uses all references - Seedance)") { doAnimate(true) })
         root.addView(btn("Generate Image (prompt only - Seedream)") { doGenerateImage() })
         root.addView(btn("Generate Video (prompt only - Seedance)") { doAnimate(false) })
         root.addView(TextView(this).apply {
@@ -169,7 +182,7 @@ class MainActivity : Activity() {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
-            startActivityForResult(Intent.createChooser(intent, "Select references"), REQUEST_PICK)
+            startActivityForResult(Intent.createChooser(intent, "Select multiple references"), REQUEST_PICK)
         } catch (e: Exception) {
             Toast.makeText(this, "No picker", Toast.LENGTH_SHORT).show()
         }
@@ -179,6 +192,7 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_PICK && resultCode == RESULT_OK) {
             selectedImageUris.clear()
+            selectedThumbs.removeAllViews()
             data?.clipData?.let { clip ->
                 for (i in 0 until clip.itemCount) {
                     clip.getItemAt(i).uri?.let { selectedImageUris.add(it) }
@@ -186,12 +200,37 @@ class MainActivity : Activity() {
             } ?: data?.data?.let { selectedImageUris.add(it) }
 
             if (selectedImageUris.isNotEmpty()) {
+                // Show first in main preview
                 try {
                     contentResolver.openInputStream(selectedImageUris.first())?.use { stream ->
                         preview.setImageBitmap(BitmapFactory.decodeStream(stream))
                     }
                 } catch (e: Exception) {}
-                status.text = "${selectedImageUris.size} reference(s) selected"
+
+                // Thumbnail strip for all selected
+                selectedImageUris.forEachIndexed { index, uri ->
+                    val thumb = ImageView(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(120, 90).apply { marginEnd = 8 }
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        setBackgroundColor(0xFF333333.toInt())
+                        isFocusable = true
+                        setOnClickListener {
+                            try {
+                                contentResolver.openInputStream(uri)?.use { stream ->
+                                    preview.setImageBitmap(BitmapFactory.decodeStream(stream))
+                                }
+                            } catch (_: Exception) {}
+                        }
+                        try {
+                            contentResolver.openInputStream(uri)?.use { stream ->
+                                setImageBitmap(BitmapFactory.decodeStream(stream))
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    selectedThumbs.addView(thumb)
+                }
+
+                status.text = "${selectedImageUris.size} reference(s) selected. Video uses all, Edit uses first."
             }
         }
     }
@@ -216,7 +255,7 @@ class MainActivity : Activity() {
         if (selectedImageUris.isEmpty()) return toast("Select reference first")
         val input = EditText(this).apply { setText("high quality, keep person") }
         AlertDialog.Builder(this)
-            .setTitle("Edit prompt")
+            .setTitle("Edit prompt (uses first reference)")
             .setView(input)
             .setPositiveButton("Go") { _, _ ->
                 val p = input.text.toString()
@@ -271,7 +310,7 @@ class MainActivity : Activity() {
         val dur = arrayOf("5s", "8s", "10s", "15s")
         var selectedDur = "5s"
         AlertDialog.Builder(this)
-            .setTitle(if (withRef) "Animate (Seedance 2.5)" else "Generate video (Seedance prompt only)")
+            .setTitle(if (withRef) "Animate (Seedance 2.5 - uses all refs)" else "Generate video (Seedance prompt only)")
             .setView(input)
             .setSingleChoiceItems(dur, 0) { _, which -> selectedDur = dur[which] }
             .setPositiveButton("Go") { _, _ ->
