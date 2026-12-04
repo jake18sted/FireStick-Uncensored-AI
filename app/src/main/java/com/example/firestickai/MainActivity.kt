@@ -33,7 +33,7 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply { addView(root) }
 
         val title = TextView(this).apply {
-            text = "Uncensored AI (Venice) v1.11"
+            text = "Uncensored AI (Venice) v1.12"
             textSize = 26f
             setTextColor(0xFFFFFFFF.toInt())
         }
