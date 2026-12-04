@@ -123,35 +123,39 @@ class VeniceApiClient(private val apiKey: String, private val context: Context) 
         }
     }
 
-    private fun extractImageBytes(responseBody: String?, contentType: String?): ByteArray? {
-        if (responseBody == null) return null
-        if (contentType?.contains("image") == true) return responseBody.toByteArray()
-        return try {
-            val j = JSONObject(responseBody)
-            val b64 = j.optJSONArray("images")?.optString(0)
-                ?: j.optJSONObject("data")?.optString("b64_json")
-                ?: j.optString("b64_json")
-            if (!b64.isNullOrBlank()) Base64.decode(b64, Base64.DEFAULT) else null
-        } catch (e: Exception) { null }
-    }
-
     fun editImage(prompt: String, imageUris: List<Uri>): GenResult {
         if (imageUris.isEmpty()) return GenResult(error = "No reference images")
-        val b64 = processImageForUpload(imageUris.first()) ?: return GenResult(error = "Failed to process reference image")
+        val processed = imageUris.mapNotNull { processImageForUpload(it) }
+        if (processed.isEmpty()) return GenResult(error = "Failed to process reference images")
+
         val json = JSONObject().apply {
-            put("model", "seedream-v5-5-edit")
             put("prompt", prompt)
-            put("image", b64)
             put("safe_mode", false)
             put("output_format", "jpeg")
             put("aspect_ratio", "auto")
             put("resolution", "1K")
+            if (processed.size == 1) {
+                put("model", "seedream-v5-5-edit")
+                put("image", processed.first())
+            } else {
+                put("modelId", "seedream-v5-5-edit")
+                val arr = JSONArray()
+                processed.take(5).forEach { arr.put(it) }
+                put("images", arr)
+            }
         }
+
+        val url = if (processed.size == 1)
+            "https://api.venice.ai/api/v1/image/edit"
+        else
+            "https://api.venice.ai/api/v1/image/multi-edit"
+
         val req = Request.Builder()
-            .url("https://api.venice.ai/api/v1/image/edit")
+            .url(url)
             .addHeader("Authorization", "Bearer $apiKey")
             .post(json.toString().toRequestBody("application/json".toMediaType()))
             .build()
+
         return try {
             client.newCall(req).execute().use { resp ->
                 val reason = violationReason(resp)
@@ -159,19 +163,20 @@ class VeniceApiClient(private val apiKey: String, private val context: Context) 
                     val body = resp.body?.string()?.take(400) ?: ""
                     return GenResult(error = reason ?: "HTTP ${resp.code}: $body")
                 }
-                val bytes = extractImageBytes(resp.body?.string(), resp.header("Content-Type"))
-                    ?: return GenResult(error = "No image data in response")
+                val bytes = resp.body?.bytes() ?: return GenResult(error = "No image data in response")
+                if (bytes.isEmpty() || bytes.size < 1000) return GenResult(error = "Empty or invalid image response")
                 GenResult(file = saveBytes(bytes, "jpg"))
             }
         } catch (e: Exception) { GenResult(error = e.message ?: "Edit exception") }
     }
 
     fun generateImage(prompt: String): GenResult {
+        // Align with v1.11 working params for prompt-only
         val json = JSONObject().apply {
             put("model", "seedream-v5-5")
             put("prompt", prompt)
             put("safe_mode", false)
-            put("output_format", "jpeg")
+            put("format", "jpeg")
             put("resolution", "1K")
             put("aspect_ratio", "1:1")
         }
@@ -187,8 +192,21 @@ class VeniceApiClient(private val apiKey: String, private val context: Context) 
                     val body = resp.body?.string()?.take(400) ?: ""
                     return GenResult(error = reason ?: "HTTP ${resp.code}: $body")
                 }
-                val bytes = extractImageBytes(resp.body?.string(), resp.header("Content-Type"))
-                    ?: return GenResult(error = "No image data")
+                val ct = resp.header("Content-Type") ?: ""
+                val bytes = if (ct.contains("image")) {
+                    resp.body?.bytes() ?: return GenResult(error = "No image data")
+                } else {
+                    // Fallback JSON path (v1.11 style)
+                    val bodyStr = resp.body?.string() ?: return GenResult(error = "Empty response")
+                    try {
+                        val j = JSONObject(bodyStr)
+                        val b64 = j.optJSONArray("images")?.optString(0)
+                            ?: j.optJSONObject("data")?.optString("b64_json")
+                            ?: j.optString("b64_json")
+                        if (!b64.isNullOrBlank()) Base64.decode(b64, Base64.DEFAULT) else null
+                    } catch (e: Exception) { null } ?: return GenResult(error = "No image data")
+                }
+                if (bytes.isEmpty() || bytes.size < 1000) return GenResult(error = "Empty or invalid image response")
                 GenResult(file = saveBytes(bytes, "jpg"))
             }
         } catch (e: Exception) { GenResult(error = e.message ?: "Generate exception") }
@@ -207,7 +225,7 @@ class VeniceApiClient(private val apiKey: String, private val context: Context) 
             put("prompt", prompt)
             put("duration", duration)
             put("resolution", "720p")
-            // Use auto so output can match reference when present; fixed 16:9 otherwise
+            // Prompt-only uses 16:9 like v1.11; refs use auto
             put("aspect_ratio", if (hasRefs) "auto" else "16:9")
             if (imageUris.size == 1) {
                 val b64 = processImageForUpload(imageUris.first()) ?: return GenResult(error = "Failed to process reference image")
@@ -256,11 +274,11 @@ class VeniceApiClient(private val apiKey: String, private val context: Context) 
                         val ct = prr.header("Content-Type") ?: ""
                         if (prr.isSuccessful && (ct.contains("video") || ct.contains("octet-stream"))) {
                             val bytes = prr.body?.bytes() ?: return GenResult(error = "Empty video body")
+                            if (bytes.size < 1000) return GenResult(error = "Empty or invalid video")
                             return GenResult(file = saveBytes(bytes, "mp4"))
                         }
                         if (!prr.isSuccessful && prr.code != 202 && prr.code != 404) {
                             val errBody = prr.body?.string()?.take(200) ?: ""
-                            // Log but continue if pending-like
                         }
                     }
                 }
