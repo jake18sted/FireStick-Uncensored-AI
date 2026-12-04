@@ -32,74 +32,76 @@ class VeniceApiClient(private val apiKey: String, private val context: Context) 
      * - JPEG compressed under ~15 MB (well under 25 MB limit)
      * Returns pure base64 (no data: prefix).
      */
-    private fun processImageForUpload(uri: Uri): String? = try {
-        val input = context.contentResolver.openInputStream(uri) ?: return null
-        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeStream(input, null, options)
-        input.close()
+    private fun processImageForUpload(uri: Uri): String? {
+        return try {
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(input, null, options)
+            input.close()
 
-        val origW = options.outWidth
-        val origH = options.outHeight
-        if (origW <= 0 || origH <= 0) return null
+            val origW = options.outWidth
+            val origH = options.outHeight
+            if (origW <= 0 || origH <= 0) return null
 
-        var sample = 1
-        while (origW / sample > 2048 || origH / sample > 2048) sample *= 2
+            var sample = 1
+            while (origW / sample > 2048 || origH / sample > 2048) sample *= 2
 
-        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sample }
-        val stream2 = context.contentResolver.openInputStream(uri) ?: return null
-        var bmp = BitmapFactory.decodeStream(stream2, null, decodeOptions) ?: return null
-        stream2.close()
+            val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sample }
+            val stream2 = context.contentResolver.openInputStream(uri) ?: return null
+            var bmp = BitmapFactory.decodeStream(stream2, null, decodeOptions) ?: return null
+            stream2.close()
 
-        // Enforce aspect ratio 0.45..2.4 by center-cropping if needed
-        val ar = bmp.width.toFloat() / bmp.height
-        if (ar < 0.45f || ar > 2.4f) {
-            val targetAr = if (ar < 0.45f) 0.5f else 2.0f
-            val newW: Int
-            val newH: Int
-            if (ar < targetAr) {
-                newW = (bmp.height * targetAr).toInt().coerceAtLeast(512)
-                newH = bmp.height
-            } else {
-                newW = bmp.width
-                newH = (bmp.width / targetAr).toInt().coerceAtLeast(512)
+            // Enforce aspect ratio 0.45..2.4 by center-cropping if needed
+            val ar = bmp.width.toFloat() / bmp.height
+            if (ar < 0.45f || ar > 2.4f) {
+                val targetAr = if (ar < 0.45f) 0.5f else 2.0f
+                val newW: Int
+                val newH: Int
+                if (ar < targetAr) {
+                    newW = (bmp.height * targetAr).toInt().coerceAtLeast(512)
+                    newH = bmp.height
+                } else {
+                    newW = bmp.width
+                    newH = (bmp.width / targetAr).toInt().coerceAtLeast(512)
+                }
+                val x = ((bmp.width - newW) / 2).coerceAtLeast(0)
+                val y = ((bmp.height - newH) / 2).coerceAtLeast(0)
+                val cropW = newW.coerceAtMost(bmp.width)
+                val cropH = newH.coerceAtMost(bmp.height)
+                val cropped = Bitmap.createBitmap(bmp, x, y, cropW, cropH)
+                if (cropped != bmp) bmp.recycle()
+                bmp = cropped
             }
-            val x = ((bmp.width - newW) / 2).coerceAtLeast(0)
-            val y = ((bmp.height - newH) / 2).coerceAtLeast(0)
-            val cropW = newW.coerceAtMost(bmp.width)
-            val cropH = newH.coerceAtMost(bmp.height)
-            val cropped = Bitmap.createBitmap(bmp, x, y, cropW, cropH)
-            if (cropped != bmp) bmp.recycle()
-            bmp = cropped
+
+            // Scale so min side >= 512 and max side <= 2048
+            val minSide = minOf(bmp.width, bmp.height)
+            val maxSide = maxOf(bmp.width, bmp.height)
+            var scale = 1f
+            if (minSide < 512) scale = 512f / minSide
+            if (maxSide * scale > 2048) scale = 2048f / maxSide
+            if (scale != 1f) {
+                val nw = (bmp.width * scale).toInt().coerceAtLeast(512)
+                val nh = (bmp.height * scale).toInt().coerceAtLeast(512)
+                val scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true)
+                if (scaled != bmp) bmp.recycle()
+                bmp = scaled
+            }
+
+            // Compress to JPEG, targeting under 15 MB
+            var quality = 90
+            var bytes: ByteArray
+            do {
+                val baos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                bytes = baos.toByteArray()
+                quality -= 10
+            } while (bytes.size > 15 * 1024 * 1024 && quality >= 40)
+
+            bmp.recycle()
+            Base64.encodeToString(bytes, Base64.NO_WRAP)
+        } catch (e: Exception) {
+            null
         }
-
-        // Scale so min side >= 512 and max side <= 2048
-        val minSide = minOf(bmp.width, bmp.height)
-        val maxSide = maxOf(bmp.width, bmp.height)
-        var scale = 1f
-        if (minSide < 512) scale = 512f / minSide
-        if (maxSide * scale > 2048) scale = 2048f / maxSide
-        if (scale != 1f) {
-            val nw = (bmp.width * scale).toInt().coerceAtLeast(512)
-            val nh = (bmp.height * scale).toInt().coerceAtLeast(512)
-            val scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true)
-            if (scaled != bmp) bmp.recycle()
-            bmp = scaled
-        }
-
-        // Compress to JPEG, targeting under 15 MB
-        var quality = 90
-        var bytes: ByteArray
-        do {
-            val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-            bytes = baos.toByteArray()
-            quality -= 10
-        } while (bytes.size > 15 * 1024 * 1024 && quality >= 40)
-
-        bmp.recycle()
-        Base64.encodeToString(bytes, Base64.NO_WRAP)
-    } catch (e: Exception) {
-        null
     }
 
     private fun saveBytes(bytes: ByteArray, ext: String): File? = try {
